@@ -14,6 +14,7 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::{env, fs};
@@ -245,49 +246,42 @@ fn get_proc_runtime_secs(pid: Pid) -> Result<u64> {
     if runtime_seconds_float < 0.0 { Ok(0) } else { Ok(runtime_seconds_float.round() as u64) }
 }
 
-/// Gets a list of direct children for a given parent PID.
-/// Returns an empty vector on error or if no children are found.
-fn get_children_of_pid(parent_pid: Pid) -> Vec<Pid> {
-    let mut children = Vec::new();
+/// Group children by parent in a single pass over /proc.
+fn get_children_by_parent() -> HashMap<Pid, Vec<Pid>> {
+    let mut children = HashMap::new();
+    let Ok(entries) = fs::read_dir(PROC_PATH) else { return children };
 
-    if let Ok(entries) = fs::read_dir(PROC_PATH) {
-        for entry_result in entries {
-            if let Ok(path) = entry_result.map(|x| x.path()) {
-                if !path.is_dir() || !is_valid_proc_entry(&path) {
-                    continue;
-                }
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_valid_proc_entry(&path) || !path.is_dir() {
+            continue;
+        }
 
-                if let Some(pid) =
-                    path.file_name().and_then(|x| x.to_str()).and_then(|x| x.parse::<i32>().ok())
-                {
-                    let pid = Pid::from_raw(pid);
-                    if get_proc_ppid(pid) != parent_pid {
-                        continue;
-                    }
-                    children.push(pid);
-                }
+        if let Some(pid) =
+            path.file_name().and_then(|x| x.to_str()).and_then(|x| x.parse::<i32>().ok())
+        {
+            let pid = Pid::from_raw(pid);
+            let ppid = get_proc_ppid(pid);
+            if ppid.as_raw() >= 0 {
+                children.entry(ppid).or_default().push(pid);
             }
         }
     }
     children
 }
 
-/// Recursively gets all children (direct and indirect) of a given parent PID.
-/// Returns an empty vector if no children or on error.
-fn get_children_of_pid_rec(parent_pid: Pid) -> Vec<Pid> {
-    let direct_children = get_children_of_pid(parent_pid);
-    if direct_children.is_empty() {
-        return Vec::new();
+/// List direct children first, then each child's subtree in /proc order.
+fn descendants(parent_pid: Pid, mut children: HashMap<Pid, Vec<Pid>>) -> Vec<Pid> {
+    let mut all_children = Vec::new();
+    let mut pending = vec![parent_pid];
+    while let Some(pid) = pending.pop() {
+        if let Some(mut direct) = children.remove(&pid) {
+            // Processes can be reparented during the scan. Never include the root itself.
+            direct.retain(|&child| child != parent_pid);
+            pending.extend(direct.iter().rev());
+            all_children.extend(direct);
+        }
     }
-
-    // Start with direct children
-    let mut all_children = direct_children.clone();
-    for child_pid in direct_children {
-        // Iterate over a copy or by reference
-        let mut nested_children = get_children_of_pid_rec(child_pid);
-        all_children.append(&mut nested_children);
-    }
-
     all_children
 }
 
@@ -320,7 +314,7 @@ fn proc_children_checker(
 ) -> Result<()> {
     // query for possible test cases in the children of executed proc,
     // instead of trying to kill main proc
-    let children = get_children_of_pid_rec(ppid);
+    let children = descendants(ppid, get_children_by_parent());
 
     let filtered_children: Vec<_> = children
         .into_iter()
@@ -555,11 +549,26 @@ mod tests {
         assert!(output.contains("TRUNCATED DUE TO TIMEOUT"));
     }
 
+    #[test]
+    fn descendants_preserve_subtree_order() {
+        let [root, a, b, c, d, e, unrelated] = [1, 2, 3, 4, 5, 6, 7].map(Pid::from_raw);
+        let children = HashMap::from([
+            (root, vec![a, b]),
+            (a, vec![c]),
+            (b, vec![d]),
+            (c, vec![e]),
+            (e, vec![root]),
+            (unrelated, vec![Pid::from_raw(8)]),
+        ]);
+
+        assert_eq!(descendants(root, children), [a, b, c, e, d]);
+    }
+
     #[tokio::test]
     async fn get_children_rec_pids() {
         let (_, ppid) = spawn_children().await.unwrap();
 
-        let children = get_children_of_pid_rec(ppid);
+        let children = descendants(ppid, get_children_by_parent());
         assert_eq!(children.len(), 2);
         let cmdlines = children.iter().map(|pid| get_cmdline_from_pid(*pid)).collect::<Vec<_>>();
         assert_eq!(cmdlines, vec![vec!["sleep", "5"], vec!["sleep", "6"]]);
@@ -572,7 +581,7 @@ mod tests {
     async fn get_children_pids() {
         let (_, ppid) = spawn_children().await.unwrap();
 
-        let children = get_children_of_pid(ppid);
+        let children = get_children_by_parent().remove(&ppid).unwrap();
         assert_eq!(children.len(), 2);
         let cmdlines = children.iter().map(|pid| get_cmdline_from_pid(*pid)).collect::<Vec<_>>();
         assert_eq!(cmdlines, vec![vec!["sleep", "5"], vec!["sleep", "6"]]);
@@ -585,7 +594,7 @@ mod tests {
     async fn get_ppid() {
         let (_, ppid) = spawn_children().await.unwrap();
 
-        let children = get_children_of_pid(ppid);
+        let children = get_children_by_parent().remove(&ppid).unwrap();
         assert_eq!(children.len(), 2);
         assert_eq!(get_proc_ppid(children[0]), ppid);
 
